@@ -1,7 +1,10 @@
 #include "engine.h"
 
 #include <algorithm>
-#include <regex>
+#include <cctype>
+#include <mutex>
+#include <shared_mutex>
+#include <string_view>
 
 #include "pyregex.h"
 
@@ -19,43 +22,15 @@ Result feature_result(const Feature& feat, bool success, AddressSet locations) {
     return r;
 }
 
-Result eval_substring(const Feature& feat, const FeatureSet& features) {
+// capa.features.common.Substring.evaluate and Regex.evaluate. A regex std::regex cannot
+// express matches nothing -- the rule loader has already said so.
+Result eval_string_pattern(const Feature& feat, const FeatureSet& features) {
+    const StringPattern& pattern = string_pattern(feat);
     std::map<std::string, AddressSet> matches;
-    for (const auto& [f, locs] : features) {
-        if (f.type != FeatureType::String) continue;
-        if (f.s.find(feat.s) != std::string::npos) {
-            auto& dst = matches[f.s];
-            dst.insert(locs.begin(), locs.end());
-        }
-    }
-    Result r;
-    r.node_is_statement = false;
-    r.feature = feat;
-    if (!matches.empty()) {
-        r.success = true;
-        r.captures.reserve(matches.size());
-        // `matches` is a std::map, so this moves them out already sorted by string.
-        for (auto& [str, locs] : matches) {
-            r.locations.insert(locs.begin(), locs.end());
-            r.captures.emplace_back(str, std::move(locs));
-        }
-    }
-    return r;
-}
-
-// capa.features.common.Regex.evaluate. The pattern is Python's, compiled with re.DOTALL
-// (and re.IGNORECASE for /i); see pyregex.h for how it is carried over to std::regex. A
-// pattern std::regex cannot express matches nothing -- the rule loader has already said so.
-Result eval_regex(const Feature& feat, const FeatureSet& features) {
-    const std::regex* re = compile_capa_regex(feat.s);
-    std::map<std::string, AddressSet> matches;
-    if (re) {
+    if (pattern.valid()) {
         for (const auto& [f, locs] : features) {
             if (f.type != FeatureType::String) continue;
-            if (std::regex_search(f.s, *re)) {
-                auto& dst = matches[f.s];
-                dst.insert(locs.begin(), locs.end());
-            }
+            if (pattern.matches(SearchText(f.s))) matches[f.s].insert(locs);
         }
     }
     Result r;
@@ -66,7 +41,7 @@ Result eval_regex(const Feature& feat, const FeatureSet& features) {
         r.captures.reserve(matches.size());
         // `matches` is a std::map, so this moves them out already sorted by string.
         for (auto& [str, locs] : matches) {
-            r.locations.insert(locs.begin(), locs.end());
+            r.locations.insert(locs);
             r.captures.emplace_back(str, std::move(locs));
         }
     }
@@ -119,12 +94,111 @@ Result eval_os(const Feature& feat, const FeatureSet& features) {
 
 }  // namespace
 
+namespace {
+
+// ASCII only, which is what std::regex's icase does in the "C" locale this program runs in.
+char ascii_lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+
+std::string ascii_lower(std::string s) {
+    for (char& c : s) c = ascii_lower(c);
+    return s;
+}
+
+// The text every match of the ECMAScript `pattern` starts with, or "" when that is not obvious. `whole` is
+// set when the pattern is nothing but that text.
+std::string leading_literal(const std::string& pattern, bool& whole) {
+    whole = false;
+    // An alternation can begin a match with any of its branches. Not worth telling a
+    // top-level one from one inside a group unless the text before the group is usable.
+    int depth = 0;
+    bool in_class = false;
+    for (std::size_t k = 0; k < pattern.size(); ++k) {
+        const char c = pattern[k];
+        if (c == '\\') ++k;
+        else if (in_class) in_class = c != ']';
+        else if (c == '[') in_class = true;
+        else if (c == '(') ++depth;
+        else if (c == ')') --depth;
+        else if (c == '|' && depth == 0) return "";
+    }
+
+    std::string literal;
+    std::size_t k = 0;
+    while (pattern.compare(k, 2, "\\b") == 0) k += 2;  // matches no text of its own
+    const bool anchored = k != 0;
+    for (; k < pattern.size(); ++k) {
+        char c = pattern[k];
+        if (std::string_view("*+?{").find(c) != std::string_view::npos) {
+            // Applies to the character before it, which may then be absent.
+            if (!literal.empty()) literal.pop_back();
+            return literal;
+        }
+        if (std::string_view("^$.()[]}|").find(c) != std::string_view::npos) return literal;
+        if (c == '\\') {
+            // An escaped letter, digit or underscore can mean a class or a control character.
+            if (k + 1 == pattern.size()) return literal;
+            c = pattern[k + 1];
+            if (!std::ispunct(static_cast<unsigned char>(c)) || c == '_') return literal;
+            ++k;
+        }
+        literal += c;
+    }
+    whole = !anchored && !literal.empty();
+    return literal;
+}
+
+}  // namespace
+
+const std::string& SearchText::lower() const {
+    if (!has_lower_) {
+        lower_ = ascii_lower(text_);
+        has_lower_ = true;
+    }
+    return lower_;
+}
+
+StringPattern::StringPattern(const Feature& feat) {
+    if (feat.type == FeatureType::Substring) {
+        kind_ = Kind::Literal;
+        literal_ = feat.s;
+        return;
+    }
+    regex_ = compile_capa_regex(feat.s);
+    if (regex_ == nullptr) return;
+    const TranslatedRegex translated = *translate_capa_regex(feat.s);
+    ignore_case_ = translated.icase;
+    bool whole = false;
+    literal_ = leading_literal(translated.pattern, whole);
+    if (ignore_case_) literal_ = ascii_lower(std::move(literal_));
+    kind_ = whole ? Kind::Literal : Kind::Regex;
+}
+
+bool StringPattern::matches(const SearchText& text) const {
+    if (kind_ == Kind::Invalid) return false;
+    if (!literal_.empty() &&
+        (ignore_case_ ? text.lower() : text.text()).find(literal_) == std::string::npos)
+        return false;
+    return kind_ == Kind::Literal || std::regex_search(text.text(), *regex_);
+}
+
+const StringPattern& string_pattern(const Feature& feat) {
+    static std::shared_mutex mutex;
+    static std::unordered_map<Feature, std::unique_ptr<const StringPattern>> patterns;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        auto it = patterns.find(feat);
+        if (it != patterns.end()) return *it->second;
+    }
+    auto compiled = std::make_unique<const StringPattern>(feat);
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    return *patterns.try_emplace(feat, std::move(compiled)).first->second;
+}
+
 Result eval_feature(const Feature& feat, const FeatureSet& features, bool /*short_circuit*/) {
     switch (feat.type) {
         case FeatureType::Substring:
-            return eval_substring(feat, features);
         case FeatureType::Regex:
-            return eval_regex(feat, features);
+            return eval_string_pattern(feat, features);
         case FeatureType::Bytes:
             return eval_bytes(feat, features);
         case FeatureType::OS:

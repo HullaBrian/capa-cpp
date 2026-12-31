@@ -1,7 +1,6 @@
 #include "feature_filter.h"
 
 #include "engine.h"
-#include "pyregex.h"
 #include "rules.h"
 
 namespace capa {
@@ -29,13 +28,11 @@ void FeatureFilter::collect(const Node& node) {
 void FeatureFilter::add_leaf(const Feature& feature) {
     switch (feature.type) {
         case FeatureType::Substring:
-            substrings_.push_back(feature.s);
+            patterns_.insert(patterns_.begin(), &string_pattern(feature));
+            ++substring_count_;
             return;
         case FeatureType::Regex:
-            // The same compiled pattern eval_regex uses. One that does not compile
-            // matches nothing there, so it can keep no string alive here either.
-            if (const std::regex* compiled = compile_capa_regex(feature.s))
-                regexes_.push_back(compiled);
+            if (string_pattern(feature).valid()) patterns_.push_back(&string_pattern(feature));
             return;
         default:
             exact_.insert(feature);
@@ -43,41 +40,23 @@ void FeatureFilter::add_leaf(const Feature& feature) {
     }
 }
 
-bool FeatureFilter::keep_string(const std::string& value) const {
-    auto memo = string_memo_.find(value);
-    if (memo != string_memo_.end()) return memo->second;
-
-    bool wanted = false;
-    for (const std::string& needle : substrings_) {
-        if (value.find(needle) != std::string::npos) {
-            wanted = true;
-            break;
-        }
-    }
-    if (!wanted) {
-        for (const std::regex* pattern : regexes_) {
+bool FeatureFilter::keep_string(const Feature& feature) const {
+    return string_memo_->get(feature, [&] {
+        const SearchText text(feature.s);
+        for (const StringPattern* pattern : patterns_) {
             // MSVC's std::regex is a backtracking engine with a complexity ceiling, and it
             // throws rather than reporting no-match when a long string pushes a pattern
-            // past it. That happens here and not in eval_regex because this tries every
-            // pattern in the ruleset against every string, where the engine only ever
-            // evaluates the patterns of rules its index already made candidates.
-            //
-            // A throw means "cannot tell", and the only safe reading of that is to keep
-            // the string: dropping one a rule might have matched would change a result,
-            // which is the one thing this filter must never do.
+            // past it. A throw means "cannot tell", and the only safe reading of that is to
+            // keep the string: dropping one a rule might have matched would change a
+            // result, which is the one thing this filter must never do.
             try {
-                if (std::regex_search(value, *pattern)) {
-                    wanted = true;
-                    break;
-                }
+                if (pattern->matches(text)) return true;
             } catch (const std::regex_error&) {
-                wanted = true;
-                break;
+                return true;
             }
         }
-    }
-    string_memo_.emplace(value, wanted);
-    return wanted;
+        return false;
+    });
 }
 
 bool FeatureFilter::keep(const Feature& feature) const {
@@ -108,7 +87,7 @@ bool FeatureFilter::keep(const Feature& feature) const {
         // Reachable exactly (`string: "..."`) *and* by scan (`substring:` / `regex:`),
         // so an exact-value test alone would be unsound.
         case FeatureType::String:
-            return exact_.count(feature) != 0 || keep_string(feature.s);
+            return exact_.count(feature) != 0 || keep_string(feature);
 
         // Everything else -- api, number, offset, mnemonic, operand[n].*, import,
         // export, section, function-name, characteristic, property, class, namespace,

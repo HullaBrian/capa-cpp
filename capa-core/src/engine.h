@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <regex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -104,6 +105,50 @@ struct Result {
 
     explicit operator bool() const { return success; }
 };
+
+// ---- string patterns ----
+
+// A string being searched, with its lower-case form made on first use.
+class SearchText {
+public:
+    explicit SearchText(const std::string& text) : text_(text) {}
+    const std::string& text() const { return text_; }
+    const std::string& lower() const;
+
+private:
+    const std::string& text_;
+    mutable std::string lower_;
+    mutable bool has_lower_ = false;
+};
+
+// A rule's `substring:` or regex (`/pat/`, `/pat/i`), ready to search with.
+//
+// std::regex is slow enough to dominate a match, and most rule regexes are plain text or
+// begin with some. So the text a match has to contain is searched for first, and the regex
+// runs only when that is present and is not already the whole pattern.
+//
+// See pyregex.h for how a Python pattern is carried over to std::regex. One that does not
+// compile matches nothing.
+class StringPattern {
+public:
+    explicit StringPattern(const Feature& feat);
+
+    // False for a regex that did not compile.
+    bool valid() const { return kind_ != Kind::Invalid; }
+    // May throw std::regex_error: MSVC's engine gives up on a search it finds too complex.
+    bool matches(const SearchText& text) const;
+
+private:
+    enum class Kind { Invalid, Literal, Regex };
+    Kind kind_ = Kind::Invalid;
+    bool ignore_case_ = false;
+    std::string literal_;  // lower-case when ignore_case_
+    const std::regex* regex_ = nullptr;  // owned by compile_capa_regex
+};
+
+// The compiled form of a Substring or Regex feature. Compiled once per pattern and kept for
+// the life of the process. Safe to call from any thread.
+const StringPattern& string_pattern(const Feature& feat);
 
 // ---- evaluation ----
 Result eval_node(const Node& node, const FeatureSet& features, bool short_circuit);

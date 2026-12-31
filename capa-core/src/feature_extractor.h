@@ -134,6 +134,12 @@ public:
     virtual std::string get_call_name(const ProcessHandle& ph, const ThreadHandle& th,
                                       const CallHandle& ch) const = 0;
 
+    // True when every feature extract_call_features returns is located at the call itself.
+    // The matcher may then split one thread's calls over several processors; otherwise it
+    // walks each thread from start to end. All of a dynamic extractor's const methods must
+    // be safe to call from several threads either way.
+    virtual bool call_features_at_call() const { return false; }
+
     // capa-cpp extension, for `--top-level-calls`: the recorded span of a call, when the
     // backend has one. Not part of capa; every capa backend returns nothing here.
     virtual std::optional<CallSpan> get_call_span(const ProcessHandle&, const ThreadHandle&,

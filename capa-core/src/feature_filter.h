@@ -30,14 +30,13 @@
 
 #include <cstddef>
 #include <memory>
-#include <regex>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "engine.h"
 #include "feature.h"
+#include "string_memo.h"
 
 namespace capa {
 
@@ -51,6 +50,7 @@ public:
     static FeatureFilter from_ruleset(const RuleSet& ruleset);
 
     // False only when nothing in the ruleset can observe this feature.
+    // Safe to call from several threads at once.
     bool keep(const Feature& feature) const;
 
     // Turns the filter into a no-op, for --no-feature-filter parity runs.
@@ -58,23 +58,25 @@ public:
     bool enabled() const { return enabled_; }
 
     std::size_t exact_count() const { return exact_.size(); }
-    std::size_t substring_count() const { return substrings_.size(); }
-    std::size_t regex_count() const { return regexes_.size(); }
+    std::size_t substring_count() const { return substring_count_; }
+    std::size_t regex_count() const { return patterns_.size() - substring_count_; }
 
 private:
     void collect(const Node& node);
     void add_leaf(const Feature& feature);
-    bool keep_string(const std::string& value) const;
+    bool keep_string(const Feature& feature) const;
 
     std::unordered_set<Feature> exact_;
-    std::vector<std::string> substrings_;
-    // Borrowed from compile_capa_regex's cache, which lives as long as the program.
-    std::vector<const std::regex*> regexes_;
+    // Every substring and regex in the ruleset, cheapest first: substrings, then regexes.
+    // A regex that does not compile is left out: it matches nothing, so it can keep no
+    // string alive either. Owned by string_pattern().
+    std::vector<const StringPattern*> patterns_;
+    std::size_t substring_count_ = 0;
 
     // A string is tested against every substring and regex in the ruleset, which is ~250
     // and ~700 of them. Distinct strings repeat heavily across a trace, so the answer is
     // worth remembering; the map is bounded by the number of distinct strings, not calls.
-    mutable std::unordered_map<std::string, bool> string_memo_;
+    std::unique_ptr<StringMemo<bool>> string_memo_ = std::make_unique<StringMemo<bool>>();
 
     bool enabled_ = true;
 };

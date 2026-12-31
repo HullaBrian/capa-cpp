@@ -36,6 +36,7 @@
 #include "match_retention.h"
 #include "memprobe.h"
 #include "module_filter.h"
+#include "parallel.h"
 #include "minidump/mdmp.h"
 #include "minidump/analysis.h"
 #include "minidump/context.h"
@@ -342,6 +343,31 @@ static int run_scan_code(const std::string& manifest_path, const std::string& ru
                  filter.exact_count(), filter.substring_count(), filter.regex_count(),
                  filter.enabled() ? "" : " (disabled)");
 
+    // Snapshots are scanned independently and reported below in manifest order. A scan of a
+    // module-sized region is large in memory, so only a few run at once.
+    constexpr std::size_t kConcurrentScans = 8;
+    std::vector<std::vector<std::map<std::string, capa::stat::DumpHit>>> scans;
+    std::vector<std::pair<std::size_t, std::size_t>> pending;
+    for (std::size_t ri = 0; ri < manifest.regions.size(); ++ri) {
+        scans.emplace_back(manifest.regions[ri].dumps.size());
+        for (std::size_t di = 0; di < manifest.regions[ri].dumps.size(); ++di)
+            if (image.snapshot(ri, di) != nullptr) pending.emplace_back(ri, di);
+    }
+    std::fprintf(stderr, "[ttd-static] scanning %zu snapshot(s) ...\n", pending.size());
+    capa::parallel_for(
+        pending.size(),
+        [&](std::size_t i) {
+            const auto [ri, di] = pending[i];
+            const capa::stat::Region& region = manifest.regions[ri];
+            // The address space as this snapshot saw it: every other region at its own
+            // newest snapshot that had already happened.
+            capa::stat::MemoryImage mem = image.at(ri, di);
+            scans[ri][di] = capa::stat::scan_dump(
+                ruleset, mem, region.base, image.snapshot(ri, di)->size(), region.entries,
+                region.executed, arch, syms, &filter);
+        },
+        kConcurrentScans);
+
     std::vector<RegionHit> records;
     std::size_t matched_regions = 0;
 
@@ -351,20 +377,13 @@ static int run_scan_code(const std::string& manifest_path, const std::string& ru
 
         for (std::size_t di = 0; di < region.dumps.size(); ++di) {
             const capa::stat::Dump& dump = region.dumps[di];
-            const capa::stat::MappedFile* snap = image.snapshot(ri, di);
-            if (snap == nullptr) continue;  // already reported by image.missing()
+            if (image.snapshot(ri, di) == nullptr) continue;  // already reported by image.missing()
             std::fprintf(stderr,
-                         "[ttd-static] scanning %s (region 0x%llx @ %s, %zu seed(s)) ...\n",
+                         "[ttd-static] scanned %s (region 0x%llx @ %s, %zu seed(s))\n",
                          dump.file.c_str(), static_cast<unsigned long long>(region.base),
                          dump.position.c_str(), region.executed.size());
 
-            // The address space as this snapshot saw it: every other region at its own
-            // newest snapshot that had already happened.
-            capa::stat::MemoryImage mem = image.at(ri, di);
-            auto found = capa::stat::scan_dump(ruleset, mem, region.base, snap->size(),
-                                               region.entries, region.executed, arch, syms,
-                                               &filter);
-
+            const std::map<std::string, capa::stat::DumpHit> found = std::move(scans[ri][di]);
             for (const auto& [rule_name, hit] : found) {
                 auto it = region_hits.find(rule_name);
                 if (it == region_hits.end()) {

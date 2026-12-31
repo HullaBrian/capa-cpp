@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "string_memo.h"
 
 namespace YAML {
 class Node;
@@ -75,6 +76,10 @@ struct Rule {
     std::string path;
     bool nursery = false;
 
+    // What the parser accepted but could not use, for the loader to print: a regex that
+    // will never match.
+    std::vector<std::string> warnings;
+
     std::string definition;  // raw YAML source (the result document's `source`)
 
     // namespace prefixes, e.g. "c2/file-transfer" -> {"c2/file-transfer", "c2"}
@@ -106,7 +111,8 @@ public:
     // Match the rules for `scope` against `features` at `addr`, using capa's feature
     // index to evaluate only candidate rules. `features` is mutated during matching
     // (match features are added so dependent rules can match) but restored to its
-    // original contents before returning, so callers may keep using it.
+    // original contents before returning, so callers may keep using it. Safe to call from
+    // several threads at once, each with its own `features`.
     MatchResults match(Scope scope, FeatureSet& features, const Address& addr) const;
 
     // The same answer from the naive matcher: every rule of the scope, in topological
@@ -125,7 +131,11 @@ public:
 
     // Direct dependency rule-names of a rule (namespaces expanded). Used by the
     // span-of-calls dedup logic. Empty set if the rule is unknown.
-    std::set<std::string> dependencies_of(const std::string& name) const;
+    const std::set<std::string>& dependencies_of(const std::string& name) const;
+
+    // Add the `match:` features (rule name and every namespace prefix) of everything in
+    // `matches` to `features`, so higher-scope and dependent rules can match on them.
+    void index_matches(FeatureSet& features, const MatchResults& matches) const;
     std::size_t size() const { return by_name_.size(); }
     std::size_t source_rule_count() const { return source_rule_count_; }
 
@@ -161,6 +171,11 @@ private:
         std::vector<std::pair<int, std::vector<Feature>>> string_rules;
         // rules that could not be indexed (rare); always treated as candidates
         std::vector<int> always_rules;
+        // rule index -> the rule indices its `match:` features make candidates
+        std::vector<std::vector<int>> dependents;
+        // string -> positions in `string_rules` of the rules it makes candidates
+        std::unique_ptr<StringMemo<std::vector<int>>> rules_by_string =
+            std::make_unique<StringMemo<std::vector<int>>>();
     };
 
     void build_scope_index(Scope scope, const std::vector<std::shared_ptr<Rule>>& ordered,
@@ -171,6 +186,10 @@ private:
     std::vector<std::shared_ptr<Rule>> rules_;  // owns all rules (incl. subscope rules)
     std::unordered_map<std::string, std::shared_ptr<Rule>> by_name_;
     std::unordered_map<std::string, std::vector<std::shared_ptr<Rule>>> by_namespace_;
+
+    // rule name -> its direct dependencies, and the `match:` features it provides
+    std::unordered_map<std::string, std::set<std::string>> dependencies_;
+    std::unordered_map<std::string, std::vector<Feature>> match_features_;
 
     std::map<Scope, ScopeIndex> scope_index_;
 

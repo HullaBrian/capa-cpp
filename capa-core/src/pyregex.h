@@ -39,8 +39,13 @@ struct TranslatedRegex {
 std::optional<TranslatedRegex> translate_python_regex(const std::string& pattern, bool icase,
                                                       std::string* error = nullptr);
 
+// The same for a pattern as a capa rule writes it: "/pat/" or "/pat/i".
+std::optional<TranslatedRegex> translate_capa_regex(const std::string& value,
+                                                    std::string* error = nullptr);
+
 // "/pat/" or "/pat/i" as a capa rule writes it, compiled with capa's flags. Null when it
-// cannot be compiled (`error` says why). Cached by value; the matcher is single-threaded.
+// cannot be compiled (`error` says why). Cached by value for the life of the process; safe
+// to call from any thread.
 const std::regex* compile_capa_regex(const std::string& value, std::string* error = nullptr);
 
 }  // namespace capa

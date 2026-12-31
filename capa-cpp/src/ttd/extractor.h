@@ -68,6 +68,7 @@ public:
                               const CallHandle& ch) const override;
 
     // The call's TTD position and return position, for --top-level-calls.
+    bool call_features_at_call() const override { return true; }
     std::optional<CallSpan> get_call_span(const ProcessHandle& ph, const ThreadHandle& th,
                                           const CallHandle& ch) const override;
 
