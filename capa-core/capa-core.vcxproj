@@ -94,12 +94,14 @@
     <ClInclude Include="src\freeze.h" />
     <ClInclude Include="src\match_retention.h" />
     <ClInclude Include="src\null_extractor.h" />
+    <ClInclude Include="src\parallel.h" />
     <ClInclude Include="src\pyregex.h" />
     <ClInclude Include="src\render.h" />
     <ClInclude Include="src\render_tree.h" />
     <ClInclude Include="src\result_document.h" />
     <ClInclude Include="src\rules.h" />
     <ClInclude Include="src\static_caps.h" />
+    <ClInclude Include="src\string_memo.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\address.cpp" />

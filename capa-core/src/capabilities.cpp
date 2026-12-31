@@ -1,11 +1,13 @@
 #include "capabilities.h"
 
 #include "match_retention.h"
+#include "parallel.h"
 
+#include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <deque>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <utility>
@@ -14,19 +16,9 @@ namespace capa {
 
 namespace {
 
-// index each match in `matches` back into `features` as MatchedRule features, so
-// higher-scope / dependent rules can match on them.
-void index_matches_into(const RuleSet& ruleset, FeatureSet& features,
-                        const MatchResults& matches) {
-    for (const auto& [name, results] : matches) {
-        auto rule = ruleset.get(name);
-        std::vector<std::string> ns = rule ? rule->namespace_prefixes() : std::vector<std::string>{};
-        for (const auto& [addr, res] : results) {
-            AddressSet loc{addr};
-            index_rule_matches(features, name, ns, loc);
-        }
-    }
-}
+// Calls matched as one unit of parallel work. Each block also repeats a span's worth of the
+// calls before it, so much smaller ones would waste time.
+constexpr std::size_t BLOCK_SIZE = 1024;
 
 void merge_features(FeatureSet& dst, FeatureSet&& src, const FeatureFilter& filter) {
     // Moved, not copied. A match tree is not the only thing this walk duplicates: every
@@ -79,26 +71,31 @@ struct CallCapabilities {
 
 CallCapabilities find_call_capabilities(const RuleSet& ruleset,
                                         const DynamicFeatureExtractor& extractor,
-                                        const ProcessHandle& ph, const ThreadHandle& th,
-                                        const CallHandle& ch) {
+                                        const ProcessHandle& ph,
+                                        const ThreadHandle& th,
+                                        const CallHandle& ch,
+                                        const FeatureFilter& filter) {
     FeatureSet features;
-    for (const auto& [f, addr] : extractor.extract_call_features(ph, th, ch))
-        features[f].insert(addr);
+    // Filtered here rather than on the way up: every handle and pointer passed to an API is
+    // a `number` feature, and the span window would otherwise carry them all.
+    for (auto& [f, addr] : extractor.extract_call_features(ph, th, ch))
+        if (filter.keep(f)) features[std::move(f)].insert(addr);
     for (const auto& [f, addr] : extractor.extract_global_features())
         features[f].insert(addr);
 
     MatchResults matches = ruleset.match(Scope::CALL, features, ch.address);
-    index_matches_into(ruleset, features, matches);
+    ruleset.index_matches(features, matches);
     return {std::move(features), std::move(matches)};
 }
 
-// sliding window over the last SPAN_SIZE calls (capa SpanOfCallsMatcher)
+// sliding window over the last `span_size` calls (capa SpanOfCallsMatcher)
 class SpanOfCallsMatcher {
 public:
     SpanOfCallsMatcher(const RuleSet& ruleset, std::size_t span_size)
         : ruleset_(ruleset), span_size_(span_size) {}
 
-    void next(const CallHandle& ch, const FeatureSet& call_features) {
+    // Slides the window forward to include `ch`, without matching.
+    void push(const FeatureSet& call_features) {
         if (window_.size() == span_size_) {
             FeatureSet overflowing = std::move(window_.front());
             window_.pop_front();
@@ -115,29 +112,33 @@ public:
         window_.push_back(call_features);
         for (const auto& [f, vas] : call_features) {
             auto& d = current_[f];
-            d.insert(vas.begin(), vas.end());
+            d.insert(vas);
         }
+    }
 
+    // Matches the window ending at `ch`, the last call pushed. The matches are kept unless
+    // `emit` is false, when they only decide what the next span suppresses.
+    void match(const CallHandle& ch, MatchRetention& retention, bool emit) {
         MatchResults matches = ruleset_.match(Scope::SPAN_OF_CALLS, current_, ch.address);
 
-        // suppress rules already emitted in the immediately preceding span, unless a
-        // newly-encountered rule depends on the suppressed one.
-        std::set<std::string> newly;
-        for (const auto& [name, _r] : matches)
-            if (!last_span_matches_.count(name)) newly.insert(name);
+        if (emit) {
+            // suppress rules already emitted in the immediately preceding span, unless a
+            // newly-encountered rule depends on the suppressed one.
+            std::set<std::string> suppressed = last_span_matches_;
+            for (const auto& [name, _r] : matches) {
+                if (last_span_matches_.count(name)) continue;
+                for (const auto& dep : ruleset_.dependencies_of(name)) suppressed.erase(dep);
+            }
 
-        std::set<std::string> suppressed = last_span_matches_;
-        for (const auto& nr : newly)
-            for (const auto& dep : ruleset_.dependencies_of(nr)) suppressed.erase(dep);
-
-        // Moved, not copied: evidence is owned by a unique_ptr now, and the trees this
-        // span produced have no other reader. The names are read again below, which a
-        // move of the values leaves untouched.
-        for (auto& [name, results] : matches) {
-            if (suppressed.count(name)) continue;
-            auto& d = matches_[name];
-            d.insert(d.end(), std::make_move_iterator(results.begin()),
-                     std::make_move_iterator(results.end()));
+            // Moved, not copied: evidence is owned by a unique_ptr now, and the trees this
+            // span produced have no other reader. The names are read again below, which a
+            // move of the values leaves untouched.
+            for (auto& [name, results] : matches) {
+                if (suppressed.count(name)) continue;
+                auto& d = matches_[name];
+                for (auto& [addr, evidence] : results)
+                    d.emplace_back(addr, retention.retain(name, std::move(evidence), d.size()));
+            }
         }
 
         last_span_matches_.clear();
@@ -164,16 +165,10 @@ struct ThreadCapabilities {
     MatchResults call_matches;
 };
 
-ThreadCapabilities find_thread_capabilities(const RuleSet& ruleset,
-                                            const DynamicFeatureExtractor& extractor,
-                                            const ProcessHandle& ph, const ThreadHandle& th,
-                                            const FeatureFilter& filter,
-                                            MatchRetention& retention, bool top_level_calls,
-                                            std::size_t span_size) {
-    FeatureSet features;
-    MatchResults call_matches;
-    SpanOfCallsMatcher span_matcher(ruleset, span_size);
-
+// The calls of a thread that are matched, as call_at() indices, in order.
+std::vector<std::size_t> select_calls(const DynamicFeatureExtractor& extractor,
+                                      const ProcessHandle& ph, const ThreadHandle& th,
+                                      bool top_level_calls) {
     // Return position of the top-level call running at the current point, if any. A TTD
     // report holds every call a thread made, including the ones an API made while carrying
     // out a call from the program. capa's dynamic rules are written against sandbox logs of
@@ -184,32 +179,63 @@ ThreadCapabilities find_thread_capabilities(const RuleSet& ruleset,
     std::optional<std::pair<std::uint64_t, std::uint64_t>> open;
 
     const std::size_t call_count = extractor.call_count(ph, th);
+    std::vector<std::size_t> selected;
+    selected.reserve(call_count);
     for (std::size_t idx = 0; idx < call_count; ++idx) {
-        const CallHandle ch = extractor.call_at(ph, th, idx);
         if (top_level_calls) {
+            const CallHandle ch = extractor.call_at(ph, th, idx);
             if (const auto span = extractor.get_call_span(ph, th, ch)) {
                 if (open && *open <= span->position) open.reset();
                 if (open) continue;  // made inside another recorded call
                 open = span->return_position;
             }
         }
-        CallCapabilities cc = find_call_capabilities(ruleset, extractor, ph, th, ch);
+        selected.push_back(idx);
+    }
+    return selected;
+}
+
+// A run of consecutive calls of one thread, matched as one unit of parallel work.
+struct CallBlock {
+    std::size_t thread = 0;  // index into the process's threads
+    std::size_t begin = 0;   // range of the thread's selected calls
+    std::size_t end = 0;
+};
+
+struct BlockCapabilities {
+    FeatureSet features;
+    MatchResults span_matches;
+    MatchResults call_matches;
+};
+
+// A span is the `span_size` calls ending at one call, and what it suppresses is what the
+// span just before it matched. So a block that first replays the `span_size` calls before it
+// finds exactly what a walk over the whole thread would find at the block's own calls --
+// given call_features_at_call(), without which a feature can outlive its call in the window.
+BlockCapabilities find_block_capabilities(const RuleSet& ruleset,
+                                          const DynamicFeatureExtractor& extractor,
+                                          const ProcessHandle& ph,
+                                          const ThreadHandle& th,
+                                          const std::vector<std::size_t>& calls,
+                                          const CallBlock& block, const FeatureFilter& filter,
+                                          MatchRetention& retention, std::size_t span_size) {
+    BlockCapabilities out;
+    SpanOfCallsMatcher span_matcher(ruleset, span_size);
+    for (std::size_t i = block.begin - std::min(block.begin, span_size); i < block.end; ++i) {
+        const CallHandle ch = extractor.call_at(ph, th, calls[i]);
+        CallCapabilities cc = find_call_capabilities(ruleset, extractor, ph, th, ch, filter);
         // The span matcher keeps its own copy for the sliding window, so it goes first
         // and the thread-wide merge -- the one whose keys are nearly all new -- gets the
         // move. The two are independent; only the order of the last use matters.
-        span_matcher.next(ch, cc.features);
-        merge_matches(call_matches, std::move(cc.matches), retention);
-        merge_features(features, std::move(cc.features), filter);
+        span_matcher.push(cc.features);
+        const bool own = i >= block.begin;
+        if (own || i + 1 == block.begin) span_matcher.match(ch, retention, own);
+        if (!own) continue;
+        merge_matches(out.call_matches, std::move(cc.matches), retention);
+        merge_features(out.features, std::move(cc.features), filter);
     }
-
-    for (const auto& [f, addr] : extractor.extract_thread_features(ph, th)) features[f].insert(addr);
-    for (const auto& [f, addr] : extractor.extract_global_features()) features[f].insert(addr);
-
-    MatchResults matches = ruleset.match(Scope::THREAD, features, th.address);
-    index_matches_into(ruleset, features, matches);
-
-    return {std::move(features), std::move(matches), span_matcher.take_matches(),
-            std::move(call_matches)};
+    out.span_matches = span_matcher.take_matches();
+    return out;
 }
 
 struct ProcessCapabilities {
@@ -237,10 +263,68 @@ ProcessCapabilities find_process_capabilities(const RuleSet& ruleset,
     FeatureSet process_features;
     MatchResults thread_matches, span_matches, call_matches;
 
-    for (const auto& th : extractor.get_threads(ph)) {
-        ThreadCapabilities tc =
-            find_thread_capabilities(ruleset, extractor, ph, th, filter, retention,
-                                     top_level_calls, span_size);
+    // One thread often makes most of a trace's calls, so the work is split into blocks of
+    // calls rather than by thread.
+    const std::vector<ThreadHandle> threads = extractor.get_threads(ph);
+    std::vector<std::vector<std::size_t>> calls(threads.size());
+    std::vector<CallBlock> blocks;
+    for (std::size_t t = 0; t < threads.size(); ++t) {
+        calls[t] = select_calls(extractor, ph, threads[t], top_level_calls);
+        const std::size_t block_size =
+            extractor.call_features_at_call() ? BLOCK_SIZE : std::max<std::size_t>(1, calls[t].size());
+        for (std::size_t begin = 0; begin < calls[t].size(); begin += block_size)
+            blocks.push_back({t, begin, std::min(begin + block_size, calls[t].size())});
+    }
+    // Shared by every block; a feature caches its hash on first use, so do that first.
+    for (const auto& [f, addr] : extractor.extract_global_features()) f.hash();
+
+    std::vector<ThreadCapabilities> thread_caps(threads.size());
+    std::vector<std::optional<BlockCapabilities>> finished(blocks.size());
+    std::size_t next_merge = 0;
+    std::mutex merge_mutex;  // guards the three above and `retention`
+
+    parallel_for(blocks.size(), [&](std::size_t b) {
+        const CallBlock& block = blocks[b];
+        // Drops the trees that are over the limit within this block alone, to bound memory.
+        // `retention` sees every match again in the merge, and has the final say.
+        MatchRetention local(retention.max_trees(), retention.keep_leaves());
+        BlockCapabilities found =
+            find_block_capabilities(ruleset, extractor, ph, threads[block.thread],
+                                    calls[block.thread], block, filter, local, span_size);
+
+        // Merged in call order, which decides which trees are kept, and as soon as that
+        // order allows, so only blocks waiting for an earlier one are held in full.
+        std::lock_guard<std::mutex> guard(merge_mutex);
+        retention.absorb_subrules(local);
+        finished[b] = std::move(found);
+        for (; next_merge < blocks.size() && finished[next_merge]; ++next_merge) {
+            BlockCapabilities next = std::move(*finished[next_merge]);
+            finished[next_merge].reset();
+            ThreadCapabilities& tc = thread_caps[blocks[next_merge].thread];
+            merge_features(tc.features, std::move(next.features), filter);
+            merge_matches(tc.call_matches, std::move(next.call_matches), retention);
+            // Spans are first counted against the limit in the process merge below, so here
+            // only the trees that merge would drop are freed.
+            for (auto& [name, results] : next.span_matches) {
+                auto& d = tc.span_matches[name];
+                for (auto& [addr, evidence] : results) {
+                    if (d.size() >= retention.max_trees()) evidence.tree.reset();
+                    d.emplace_back(addr, std::move(evidence));
+                }
+            }
+        }
+    });
+
+    for (std::size_t t = 0; t < threads.size(); ++t) {
+        const ThreadHandle& th = threads[t];
+        ThreadCapabilities tc = std::move(thread_caps[t]);
+        for (const auto& [f, addr] : extractor.extract_thread_features(ph, th))
+            tc.features[f].insert(addr);
+        for (const auto& [f, addr] : extractor.extract_global_features())
+            tc.features[f].insert(addr);
+        tc.thread_matches = ruleset.match(Scope::THREAD, tc.features, th.address);
+        ruleset.index_matches(tc.features, tc.thread_matches);
+
         merge_features(process_features, std::move(tc.features), filter);
         merge_matches(thread_matches, std::move(tc.thread_matches), retention);
         merge_matches(span_matches, std::move(tc.span_matches), retention);
@@ -320,16 +404,8 @@ Capabilities find_dynamic_capabilities(const RuleSet& ruleset,
     // build the feature set of all process-and-lower matches, so file-scope rules can
     // match: on them.
     FeatureSet process_and_lower;
-    for (const MatchResults* mr : {&all_process, &all_thread, &all_span, &all_call}) {
-        for (const auto& [name, results] : *mr) {
-            AddressSet locations;
-            for (const auto& [addr, res] : results) locations.insert(addr);
-            auto rule = ruleset.get(name);
-            std::vector<std::string> ns =
-                rule ? rule->namespace_prefixes() : std::vector<std::string>{};
-            index_rule_matches(process_and_lower, name, ns, locations);
-        }
-    }
+    for (const MatchResults* mr : {&all_process, &all_thread, &all_span, &all_call})
+        ruleset.index_matches(process_and_lower, *mr);
 
     FileCapabilities file_caps =
         find_file_capabilities(ruleset, extractor, std::move(process_and_lower), filter);

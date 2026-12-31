@@ -10,6 +10,7 @@
 #include <functional>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -18,6 +19,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "com_database.h"
+#include "parallel.h"
 #include "pyregex.h"
 
 namespace capa {
@@ -713,15 +715,18 @@ Feature make_feature(const std::string& key, const PValue& value, const std::str
     throw InvalidRule{"unexpected statement: " + key};
 }
 
-void reject_invalid_regex(const Feature& f) {
-    // capa compiles every regex as the rule loads and rejects the rule if it does not
-    // compile. A pattern that is valid Python but has no std::regex translation is kept
-    // (it may still be meaningful to a reader of the rule) but cannot match; say so.
-    if (f.type != FeatureType::Regex) return;
+// capa compiles every regex as the rule loads and rejects the rule if it does not compile.
+// A pattern that is valid Python but has no std::regex translation is kept (it may still be
+// meaningful to a reader of the rule) but cannot match; say so.
+void warn_invalid_regexes(const Node& node, std::vector<std::string>& warnings) {
+    if (node.is_statement)
+        for (const Node& child : node.stmt->children) warn_invalid_regexes(child, warnings);
+    if (node.is_statement && node.stmt->type != StatementType::Range) return;
+    const Feature& feature = node.is_statement ? node.stmt->range_child : node.feature;
     std::string why;
-    if (!compile_capa_regex(f.s, &why))
-        std::fprintf(stderr, "warning: regex %s cannot be compiled (%s); it will never match\n",
-                     f.s.c_str(), why.c_str());
+    if (feature.type == FeatureType::Regex && !compile_capa_regex(feature.s, &why))
+        warnings.push_back("regex " + feature.s + " cannot be compiled (" + why +
+                           "); it will never match");
 }
 
 std::string com_guid_bytes(const std::string& guid) {
@@ -791,7 +796,6 @@ Node build_feature(const std::string& key, const YVal& initial_value,
         } else {
             throw InvalidRule{"unexpected count term without a value: " + term};
         }
-        reject_invalid_regex(feature);
 
         auto stmt = std::make_shared<Statement>();
         stmt->type = StatementType::Range;
@@ -878,7 +882,6 @@ Node build_feature(const std::string& key, const YVal& initial_value,
     if (!known_feature_key(key)) throw InvalidRule{"unexpected statement: " + key};
     auto [value, desc] = parse_description(initial_value, key, initial_description);
     Feature feature = make_feature(key, value, desc.value_or(""));
-    reject_invalid_regex(feature);
     validate(feature);
     return Node::of_feature(feature);
 }
@@ -1372,6 +1375,7 @@ Rule Rule::from_yaml_node(const YAML::Node& doc, const std::string& definition) 
     // whose root is a subscope then fails to evaluate. Rejecting it is the useful reading.
     if (rule.root.is_statement && rule.root.stmt->type == StatementType::Subscope)
         throw InvalidRule{"top level statement may not be a subscope"};
+    warn_invalid_regexes(rule.root, rule.warnings);
     return rule;
 }
 
@@ -1417,6 +1421,15 @@ std::set<std::string> rule_dependencies(
         }
     }
     return deps;
+}
+
+void hash_features(const Node& node) {
+    if (!node.is_statement) {
+        node.feature.hash();
+        return;
+    }
+    if (node.stmt->type == StatementType::Range) node.stmt->range_child.hash();
+    for (const Node& child : node.stmt->children) hash_features(child);
 }
 
 // walk tree, replace Subscope children with MatchedRule features, yield new rules
@@ -1506,6 +1519,14 @@ RuleSet::RuleSet(std::vector<std::shared_ptr<Rule>> input) {
         }
     }
 
+    for (const auto& r : rules_) {
+        dependencies_[r->name] = rule_dependencies(*r, by_namespace_);
+        std::vector<Feature>& provided = match_features_[r->name];
+        provided.clear();
+        provided.push_back(Feature::matched_rule(r->name));
+        for (const auto& ns : r->namespace_prefixes()) provided.push_back(Feature::matched_rule(ns));
+    }
+
     // 2b. report `match:` targets that no loaded rule provides. Nothing downstream fails
     //     loudly on these: the topological walk below skips unknown names, and match() just
     //     never produces the matched_rule feature -- so every dependent silently stops
@@ -1515,7 +1536,7 @@ RuleSet::RuleSet(std::vector<std::shared_ptr<Rule>> input) {
     {
         std::map<std::string, std::vector<std::string>> unresolved;  // dep -> dependents
         for (const auto& r : rules_)
-            for (const auto& dep : rule_dependencies(*r, by_namespace_))
+            for (const auto& dep : dependencies_of(r->name))
                 if (!by_name_.count(dep)) unresolved[dep].push_back(r->name);
         for (const auto& [dep, dependents] : unresolved) {
             std::string who;
@@ -1533,6 +1554,12 @@ RuleSet::RuleSet(std::vector<std::shared_ptr<Rule>> input) {
     //    the index picks among `and:` children in their optimized order.
     for (const auto& r : rules_) optimize_node(r->root);
 
+    // Feature caches its hash on first use, which must not happen on several matching
+    // threads at once. Done before indexing, so that the copies the index keeps have theirs.
+    for (const auto& r : rules_) hash_features(r->root);
+    for (const auto& [name, provided] : match_features_)
+        for (const Feature& f : provided) f.hash();
+
     // 4. topological order over all rules (deps before dependents)
     std::vector<std::shared_ptr<Rule>> ordered;
     {
@@ -1541,7 +1568,7 @@ RuleSet::RuleSet(std::vector<std::shared_ptr<Rule>> input) {
             [&](const std::shared_ptr<Rule>& r) {
                 if (seen.count(r->name)) return;
                 seen.insert(r->name);  // insert before recursion to tolerate cycles
-                for (const auto& dep : rule_dependencies(*r, by_namespace_)) {
+                for (const auto& dep : dependencies_of(r->name)) {
                     auto it = by_name_.find(dep);
                     if (it != by_name_.end()) rec(it->second);
                 }
@@ -1599,6 +1626,16 @@ void RuleSet::build_scope_index(Scope scope, const std::vector<std::shared_ptr<R
         if (scan_bytes) si.always_rules.push_back(i);
         if (!string_feats.empty()) si.string_rules.emplace_back(i, std::move(string_feats));
     }
+
+    si.dependents.resize(si.matchables.size());
+    for (std::size_t i = 0; i < si.matchables.size(); ++i) {
+        std::vector<int>& out = si.dependents[i];
+        for (const Feature& mf : match_features_.at(si.matchables[i].name)) {
+            auto it = si.rules_by_feature.find(mf);
+            if (it != si.rules_by_feature.end())
+                out.insert(out.end(), it->second.begin(), it->second.end());
+        }
+    }
 }
 
 const std::vector<const MatchableRule*>& RuleSet::rules_for_scope(Scope scope) const {
@@ -1631,18 +1668,28 @@ MatchResults RuleSet::match_indexed(const ScopeIndex& si, FeatureSet& features,
 
     // rules indexed only by regex/substring: scan them against the String features.
     if (!si.string_rules.empty()) {
-        FeatureSet string_features;
-        for (const auto& [f, locs] : features)
-            if (f.type == FeatureType::String) string_features[f] = locs;
-        if (!string_features.empty()) {
-            for (const auto& [idx, wanted] : si.string_rules) {
-                for (const auto& w : wanted) {
-                    if (eval_feature(w, string_features, true).success) {
-                        add(idx);
-                        break;
+        for (const auto& [f, locs] : features) {
+            if (f.type != FeatureType::String) continue;
+            const std::vector<int>& matched = si.rules_by_string->get(f, [&] {
+                std::vector<int> out;
+                const SearchText text(f.s);
+                for (const auto& [idx, wanted] : si.string_rules) {
+                    for (const auto& w : wanted) {
+                        bool hit = true;
+                        try {
+                            hit = string_pattern(w).matches(text);
+                        } catch (const std::regex_error&) {
+                            // Too complex to tell; evaluating the rule decides.
+                        }
+                        if (hit) {
+                            out.push_back(idx);
+                            break;
+                        }
                     }
                 }
-            }
+                return out;
+            });
+            for (int idx : matched) add(idx);
         }
     }
 
@@ -1651,7 +1698,7 @@ MatchResults RuleSet::match_indexed(const ScopeIndex& si, FeatureSet& features,
 
     // record match features we insert, so we can undo them before returning.
     struct Undo {
-        Feature feat;
+        const Feature* feat;  // owned by match_features_
         bool key_created;
         bool addr_inserted;
     };
@@ -1659,7 +1706,7 @@ MatchResults RuleSet::match_indexed(const ScopeIndex& si, FeatureSet& features,
     auto add_match_feature = [&](const Feature& mf) {
         auto [it, created] = features.try_emplace(mf);
         bool inserted = it->second.insert(addr);
-        if (created || inserted) undo_log.push_back({mf, created, inserted});
+        if (created || inserted) undo_log.push_back({&mf, created, inserted});
     };
 
     while (!worklist.empty()) {
@@ -1676,26 +1723,17 @@ MatchResults RuleSet::match_indexed(const ScopeIndex& si, FeatureSet& features,
         res = eval_node(*rule.root, features, /*short_circuit=*/false);
         results[rule.name].emplace_back(addr, std::make_unique<Result>(std::move(res)));
 
-        // add match features in place so dependent rules can match on them
-        add_match_feature(Feature::matched_rule(rule.name));
-        for (const auto& ns : rule.namespaces) add_match_feature(Feature::matched_rule(ns));
-
-        // re-queue any rules indexed by this match (rule name or its namespaces)
-        auto queue_dependents = [&](const Feature& mf) {
-            auto it = si.rules_by_feature.find(mf);
-            if (it != si.rules_by_feature.end())
-                for (int di : it->second) add(di);
-        };
-        queue_dependents(Feature::matched_rule(rule.name));
-        for (const auto& ns : rule.namespaces) queue_dependents(Feature::matched_rule(ns));
+        // add match features in place so dependent rules can match on them, and queue those
+        for (const Feature& mf : match_features_.at(rule.name)) add_match_feature(mf);
+        for (int di : si.dependents[idx]) add(di);
     }
 
     // undo our in-place additions (reverse order), restoring `features` exactly.
     for (auto it = undo_log.rbegin(); it != undo_log.rend(); ++it) {
         if (it->key_created) {
-            features.erase(it->feat);
+            features.erase(*it->feat);
         } else if (it->addr_inserted) {
-            auto f = features.find(it->feat);
+            auto f = features.find(*it->feat);
             if (f != features.end()) f->second.erase(addr);
         }
     }
@@ -1720,6 +1758,9 @@ MatchResults RuleSet::match(Scope scope, FeatureSet& features, const Address& ad
             for (const auto& n : names(results)) msg += " " + n;
             msg += " } != naive {";
             for (const auto& n : names(naive)) msg += " " + n;
+            // a test-only path, so one lock for every ruleset will do
+            static std::mutex mutex;
+            std::lock_guard<std::mutex> guard(mutex);
             paranoid_failures_.push_back(msg + " }");
         }
     }
@@ -1736,10 +1777,20 @@ std::shared_ptr<Rule> RuleSet::get(const std::string& name) const {
     return it == by_name_.end() ? nullptr : it->second;
 }
 
-std::set<std::string> RuleSet::dependencies_of(const std::string& name) const {
-    auto it = by_name_.find(name);
-    if (it == by_name_.end()) return {};
-    return rule_dependencies(*it->second, by_namespace_);
+const std::set<std::string>& RuleSet::dependencies_of(const std::string& name) const {
+    static const std::set<std::string> none;
+    auto it = dependencies_.find(name);
+    return it == dependencies_.end() ? none : it->second;
+}
+
+void RuleSet::index_matches(FeatureSet& features, const MatchResults& matches) const {
+    for (const auto& [name, results] : matches) {
+        auto it = match_features_.find(name);
+        if (it == match_features_.end()) continue;
+        AddressSet locations;
+        for (const auto& [addr, evidence] : results) locations.insert(addr);
+        for (const Feature& mf : it->second) features[mf].insert(locations);
+    }
 }
 
 namespace {
@@ -1790,31 +1841,44 @@ bool is_nursery_rule_path(const fs::path& path) {
 }  // namespace
 
 RuleSet RuleSet::load_from_paths(const std::vector<std::string>& paths) {
-    std::vector<std::shared_ptr<Rule>> rules;
-    int skipped = 0;
-    for (const fs::path& path : collect_rule_file_paths(paths)) {
-        std::ifstream f(path, std::ios::binary);
+    const std::vector<fs::path> files = collect_rule_file_paths(paths);
+    struct Loaded {
+        std::shared_ptr<Rule> rule;
+        std::string error;  // why there is no rule
+    };
+    std::vector<Loaded> loaded(files.size());
+    parallel_for(files.size(), [&](std::size_t i) {
+        std::ifstream f(files[i], std::ios::binary);
         std::stringstream ss;
         ss << f.rdbuf();
         try {
             auto rule = std::make_shared<Rule>(Rule::from_yaml(ss.str()));
-            rule->path = path.generic_string();
-            rule->nursery = is_nursery_rule_path(path);
-            rules.push_back(std::move(rule));
+            rule->path = files[i].generic_string();
+            rule->nursery = is_nursery_rule_path(files[i]);
+            loaded[i].rule = std::move(rule);
         } catch (const InvalidRule& e) {
-            // capa skips an empty document and refuses to run on any other bad rule;
-            // capa-cpp skips both, loudly, so one bad rule cannot take a run down.
-            ++skipped;
-            std::fprintf(stderr, "warning: skipping rule %s: %s\n", path.string().c_str(),
-                         e.message.c_str());
+            loaded[i].error = e.message;
         } catch (const std::exception& e) {
-            ++skipped;
-            std::fprintf(stderr, "warning: skipping rule %s: %s\n", path.string().c_str(), e.what());
+            loaded[i].error = e.what();
         } catch (...) {
-            ++skipped;
-            std::fprintf(stderr, "warning: skipping rule %s: unknown parse error\n",
-                         path.string().c_str());
+            loaded[i].error = "unknown parse error";
         }
+    });
+
+    std::vector<std::shared_ptr<Rule>> rules;
+    int skipped = 0;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        if (loaded[i].rule) {
+            for (const std::string& w : loaded[i].rule->warnings)
+                std::fprintf(stderr, "warning: %s\n", w.c_str());
+            rules.push_back(std::move(loaded[i].rule));
+            continue;
+        }
+        // capa skips an empty document and refuses to run on any other bad rule; capa-cpp
+        // skips both, loudly, so one bad rule cannot take a run down.
+        ++skipped;
+        std::fprintf(stderr, "warning: skipping rule %s: %s\n", files[i].string().c_str(),
+                     loaded[i].error.c_str());
     }
     if (skipped) std::fprintf(stderr, "note: skipped %d unparseable rule(s)\n", skipped);
     if (rules.empty()) {

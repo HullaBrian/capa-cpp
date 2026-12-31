@@ -3,6 +3,8 @@
 #include <cctype>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 namespace capa {
@@ -231,51 +233,48 @@ std::optional<TranslatedRegex> translate_python_regex(const std::string& p, bool
     return out;
 }
 
+std::optional<TranslatedRegex> translate_capa_regex(const std::string& value, std::string* error) {
+    // capa.features.common.Regex: value[1:-1], or value[1:-2] with IGNORECASE for "/i".
+    if (value.size() >= 2 && value.front() == '/' && value.compare(value.size() - 2, 2, "/i") == 0)
+        return translate_python_regex(value.size() == 2 ? "" : value.substr(1, value.size() - 3),
+                                      /*icase=*/true, error);
+    if (!value.empty() && value.front() == '/' && value.back() == '/')
+        return translate_python_regex(value.size() >= 2 ? value.substr(1, value.size() - 2) : "",
+                                      /*icase=*/false, error);
+    fail(error, "not a /regex/");
+    return std::nullopt;
+}
+
 const std::regex* compile_capa_regex(const std::string& value, std::string* error) {
     struct Entry {
         std::unique_ptr<std::regex> re;
         std::string error;
     };
-    static std::unordered_map<std::string, Entry> cache;
-    auto it = cache.find(value);
-    if (it != cache.end()) {
-        if (error) *error = it->second.error;
-        return it->second.re.get();
+    static std::shared_mutex mutex;
+    static std::unordered_map<std::string, Entry> cache;  // entries are never removed
+    auto result = [&](const Entry& entry) {
+        if (error) *error = entry.error;
+        return entry.re.get();
+    };
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        auto it = cache.find(value);
+        if (it != cache.end()) return result(it->second);
     }
 
     Entry entry;
-    // capa.features.common.Regex: value[1:-1], or value[1:-2] with IGNORECASE for "/i".
-    bool icase = false;
-    std::string pat;
-    if (value.size() >= 2 && value.front() == '/' && value.compare(value.size() - 2, 2, "/i") == 0) {
-        icase = true;
-        pat = value.substr(1, value.size() - 3 + (value.size() == 2 ? 1 : 0));
-        if (value.size() == 2) pat.clear();
-    } else if (!value.empty() && value.front() == '/' && value.back() == '/') {
-        pat = value.size() >= 2 ? value.substr(1, value.size() - 2) : std::string();
-    } else {
-        entry.error = "not a /regex/";
-    }
-    if (entry.error.empty()) {
-        std::string why;
-        auto translated = translate_python_regex(pat, icase, &why);
-        if (!translated) {
-            entry.error = why;
-        } else {
-            auto flags = std::regex::ECMAScript | std::regex::optimize;
-            if (translated->icase) flags |= std::regex::icase;
-            if (translated->multiline) flags |= std::regex::multiline;
-            try {
-                entry.re = std::make_unique<std::regex>(translated->pattern, flags);
-            } catch (const std::regex_error& e) {
-                entry.error = e.what();
-            }
+    if (auto translated = translate_capa_regex(value, &entry.error)) {
+        auto flags = std::regex::ECMAScript | std::regex::optimize;
+        if (translated->icase) flags |= std::regex::icase;
+        if (translated->multiline) flags |= std::regex::multiline;
+        try {
+            entry.re = std::make_unique<std::regex>(translated->pattern, flags);
+        } catch (const std::regex_error& e) {
+            entry.error = e.what();
         }
     }
-    if (error) *error = entry.error;
-    const std::regex* ptr = entry.re.get();
-    cache.emplace(value, std::move(entry));
-    return ptr;
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    return result(cache.try_emplace(value, std::move(entry)).first->second);
 }
 
 }  // namespace capa

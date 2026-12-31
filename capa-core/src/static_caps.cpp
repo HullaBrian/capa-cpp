@@ -8,20 +8,6 @@ namespace capa {
 
 namespace {
 
-// index each match in `matches` back into `features` as MatchedRule features, so
-// higher-scope / dependent rules can match on them (capa.engine.index_rule_matches).
-void index_matches_into(const RuleSet& ruleset, FeatureSet& features,
-                        const MatchResults& matches) {
-    for (const auto& [name, results] : matches) {
-        auto rule = ruleset.get(name);
-        std::vector<std::string> ns =
-            rule ? rule->namespace_prefixes() : std::vector<std::string>{};
-        AddressSet locs;
-        for (const auto& [addr, res] : results) locs.insert(addr);
-        index_rule_matches(features, name, ns, locs);
-    }
-}
-
 void merge_features(FeatureSet& dst, const FeatureSet& src, const FeatureFilter& filter) {
     // Filtered on the way up, for the same reason the dynamic walk filters: an
     // instruction contributes a `number`/`offset` feature per operand, and a
@@ -59,7 +45,7 @@ ScopeCaps find_instruction_capabilities(const RuleSet& ruleset,
     for (const auto& [feat, addr] : ex.extract_global_features()) features[feat].insert(addr);
 
     MatchResults matches = ruleset.match(Scope::INSTRUCTION, features, ih.address);
-    index_matches_into(ruleset, features, matches);
+    ruleset.index_matches(features, matches);
     return {std::move(features), std::move(matches)};
 }
 
@@ -86,7 +72,7 @@ BbCaps find_basic_block_capabilities(const RuleSet& ruleset, const StaticFeature
     for (const auto& [feat, addr] : ex.extract_global_features()) features[feat].insert(addr);
 
     MatchResults matches = ruleset.match(Scope::BASIC_BLOCK, features, bbh.address);
-    index_matches_into(ruleset, features, matches);
+    ruleset.index_matches(features, matches);
     return {std::move(features), std::move(matches), std::move(insn_matches)};
 }
 
@@ -178,16 +164,8 @@ StaticCapabilities find_static_capabilities(const RuleSet& ruleset,
 
     // feature set of all function-and-lower matches, so file-scope rules can match on them.
     FeatureSet function_and_lower;
-    for (const MatchResults* mr : {&all_function, &all_bb, &all_insn}) {
-        for (const auto& [name, results] : *mr) {
-            AddressSet locs;
-            for (const auto& [addr, res] : results) locs.insert(addr);
-            auto rule = ruleset.get(name);
-            std::vector<std::string> ns =
-                rule ? rule->namespace_prefixes() : std::vector<std::string>{};
-            index_rule_matches(function_and_lower, name, ns, locs);
-        }
-    }
+    for (const MatchResults* mr : {&all_function, &all_bb, &all_insn})
+        ruleset.index_matches(function_and_lower, *mr);
 
     FileCaps file_caps = find_file_capabilities(ruleset, ex, function_and_lower, filter);
 

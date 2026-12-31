@@ -42,6 +42,7 @@ find_package(idasdk REQUIRED)
 find_package(nlohmann_json REQUIRED)
 # capa-core reads freeze files and its com/ database through zlib.
 find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
 
 # Fedora ships static yaml-cpp as a separate package/CMake config (yaml-cpp-static)
 # from the shared one (yaml-cpp), both exporting the same yaml-cpp::yaml-cpp
@@ -117,6 +118,7 @@ ida_add_plugin(ida-capa
         nlohmann_json::nlohmann_json
         yaml-cpp::yaml-cpp
         ZLIB::ZLIB
+        Threads::Threads
     INCLUDES
         ${CAPA_CORE_DIR}
         ${CAPA_SRC_DIR}

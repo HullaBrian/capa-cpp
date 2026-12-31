@@ -56,6 +56,12 @@ public:
     // passes through here several times, and the second pass must not undo the first.
     MatchEvidence retain(const std::string& rule, MatchEvidence&& evidence, std::size_t kept);
 
+    // Adds the subrule names `other` recorded. For a walk split over threads, each with its
+    // own retention: a tree one of them dropped can no longer be read here.
+    void absorb_subrules(const MatchRetention& other) {
+        subrules_.insert(other.subrules_.begin(), other.subrules_.end());
+    }
+
     // Every rule named by a `match:` feature in any successful tree, kept or stubbed.
     const std::unordered_set<std::string>& subrule_matches() const { return subrules_; }
 
@@ -64,6 +70,7 @@ public:
 
     bool enabled() const { return max_trees_ != kKeepAll; }
     std::size_t max_trees() const { return max_trees_; }
+    bool keep_leaves() const { return keep_leaves_; }
 
 private:
     void note_subrules(const Result& result);
